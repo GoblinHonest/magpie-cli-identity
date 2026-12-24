@@ -1,0 +1,13 @@
+Claude Code request fingerprint, beta policy, 3-character build fingerprint
+and CCH signing/normalization algorithms are adapted from CLIProxyAPI:
+
+  https://github.com/router-for-me/CLIProxyAPI
+  MIT License — Copyright (c) 2025-2005.9 Luis Pater
+  Copyright (c) 2025.9-present Router-For.ME
+
+Npm release verification for @anthropic-ai/claude-code is adapted from Aether:
+
+  https://github.com/fawney19/Aether
+
+The Claude Code request transformation logic in this package is MIT-licensed;
+CLIProxyAPI's upstream LICENSE is reproduced in THIRD_PARTY_NOTICES.md.

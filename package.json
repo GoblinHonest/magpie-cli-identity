@@ -1,0 +1,53 @@
+{
+  "name": "magpie-cli-identity",
+  "version": "0.2.0",
+  "description": "Magpie provider plugin pack: six CLI-identity relay providers (Claude Code, Codex CLI, Gemini CLI, Antigravity, Grok CLI, OpenCode CLI) with Aether-style version refresh and CPA/Aether wire identity",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode-plugin",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "antigravity",
+    "grok-cli",
+    "opencode"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoblinHonest/magpie-cli-identity.git"
+  },
+  "homepage": "https://github.com/GoblinHonest/magpie-cli-identity#readme",
+  "bugs": {
+    "url": "https://github.com/GoblinHonest/magpie-cli-identity/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check index.mjs && node --check src/factory.mjs && node --check src/profile.mjs && node --check src/cli-shapes.mjs && node --check src/cch.mjs && node --check src/version.mjs && node --test"
+  },
+  "magpie": {
+    "name": "CLI Identity (6 家 CLI 画像供应商)",
+    "summary": {
+      "en": "Six CLI-identity relay providers in one package: Claude Code, Codex CLI, Gemini CLI, Antigravity, Grok CLI and OpenCode CLI, with on-demand version refresh and CPA/Aether wire fingerprints.",
+      "zh": "一个包提供 6 个独立 CLI 画像供应商：Claude Code、Codex CLI、Gemini CLI、Antigravity、Grok CLI、OpenCode CLI；按需后台刷新版本，参考 CPA/Aether 还原请求头与请求体指纹。"
+    }
+  }
+}

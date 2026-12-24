@@ -5,7 +5,7 @@ import path from "node:path"
 import { shapeMessagesBody, applyClaudeCodeHeaders } from "./profile.mjs"
 import { VersionManager, VERSION_SPECS, BUILTIN_CLI_VERSION, STAINLESS_PACKAGE_VERSION, STAINLESS_RUNTIME_VERSION } from "./version.mjs"
 import {
-  trimSlash, openAIBase, rootBase, sessionSeedFrom,
+  trimSlash, openAIBase, rootBase, sessionSeedFrom, sha256Hex, stripInternalHeaders,
   shapeCodexBody, applyCodexHeaders,
   shapeGrokBody, applyGrokHeaders,
   shapeGeminiCliBody, applyGeminiCliHeaders,
@@ -51,8 +51,16 @@ function openAIEndpointBase(raw) {
   return clean
 }
 
-function validHttpUrl(s) {
-  try { const u = new URL(String(s || "").trim()); return u.protocol === "http:" || u.protocol === "https:" } catch { return false }
+function httpOrigin(s) {
+  try {
+    const u = new URL(s)
+    if (u.protocol === "http:" || u.protocol === "https:") return u.origin
+  } catch {}
+  return ""
+}
+
+function refusedOrigin() {
+  return new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "refused cross-origin request" } }), { status: 403 })
 }
 
 function modelImage(m) {
@@ -247,7 +255,7 @@ export function makeCliPlugin(def) {
                   h["authorization"] = `Bearer ${apiKey}`
                   h["user-agent"] = def.uaHint ? def.uaHint(currentVersion()) : "magpie-cli-identity"
                 }
-                const res = await fetch(url, { signal: ctrl.signal, headers: h })
+                const res = await fetch(url, { signal: ctrl.signal, headers: h, redirect: "manual" })
                 if (res.ok) {
                   const list = normalizeModelList(await res.text())
                   if (list) {
@@ -306,7 +314,7 @@ export function makeCliPlugin(def) {
                 message: `${labelZh || key} 上游 Base URL`,
                 messages: { en: `${labelEn || key} upstream Base URL` },
                 placeholder: defaultBase,
-                validate: (v) => validHttpUrl(v) ? undefined : "请输入合法的 http(s) Base URL",
+                validate: (v) => httpOrigin(v) ? undefined : "请输入合法的 http(s) Base URL",
               },
               ...(def.extraPrompts ? def.extraPrompts(opts) : []),
             ],
@@ -320,9 +328,14 @@ export function makeCliPlugin(def) {
           const apiKey = auth?.key || auth?.access || ""
           const meta = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
           const rawBase = meta.baseURL || meta.baseUrl || opts.defaultBaseURL || defaultBase
-          const origin = (() => { try { return new URL(fmtBase(rawBase)).origin } catch { return "" } })()
-          const seed = `${key}-seed|${fmtBase(rawBase)}|${apiKey.slice(-8)}`
           const loaderBase = fmtBase(rawBase)
+          const origin = httpOrigin(loaderBase)
+          const seed = `${key}-seed|${loaderBase}|${sha256Hex(apiKey)}`
+          let authHeader = "authorization"
+          if (def.protocolKind === "anthropic" && opts.authHeader !== "bearer" && meta.authHeader !== "bearer") authHeader = "x-api-key"
+          if (def.protocolKind === "gemini" && (opts.authHeader === "x-goog-api-key" || meta.authHeader === "x-goog-api-key")) authHeader = "x-goog-api-key"
+          if (key === "openCode" && opts.useBearer === false) authHeader = "x-api-key"
+          const setAuth = (h) => h.set(authHeader, authHeader === "authorization" ? `Bearer ${apiKey}` : apiKey)
 
           return {
             baseURL: loaderBase,
@@ -330,18 +343,17 @@ export function makeCliPlugin(def) {
             headers: { "content-type": "application/json" },
             async fetch(input, init = {}) {
               const target = new URL(urlOf(input))
-              if (origin && target.origin !== origin) {
-                return new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "refused cross-origin request" } }), { status: 403 })
-              }
+              if (!origin || target.origin !== origin || !["http:", "https:"].includes(target.protocol)) return refusedOrigin()
               const method = String(init?.method || (typeof input === "object" && input?.method) || "POST").toUpperCase()
+              const headers = init?.headers || input?.headers
               if (method !== "POST") {
-                const h = new Headers(init?.headers || {})
-                h.delete(SESSION_BRIDGE_HEADER)
-                return fetch(target.href, { ...init, headers: h, method, redirect: "manual" })
+                const h = stripInternalHeaders(headers)
+                if (apiKey) setAuth(h)
+                return fetch(input instanceof Request ? input : target.href, { ...init, headers: h, method, redirect: "manual" })
               }
 
               const rawBody = await readBodyString(input, init)
-              const incomingHeaders = new Headers(init?.headers || (typeof input === "object" && input?.headers ? input.headers : undefined))
+              const incomingHeaders = new Headers(headers)
               const sessionHeader = incomingHeaders.get(SESSION_BRIDGE_HEADER) || incomingHeaders.get("x-magpie-session") || incomingHeaders.get("x-session-id") || ""
               const sessionKey = sessionHeader || sessionSeedFrom(rawBody)
               // Claude Code sends stream:true on /v1/messages; stream is only
@@ -377,8 +389,7 @@ export function makeCliPlugin(def) {
                 })
                 outBody = shaped.bodyString
                 outHeaders = applyClaudeCodeHeaders(incomingHeaders, { ...shaped.meta, stream: parsedStream }, profileOpts({}))
-                if (opts.authHeader === "bearer" || meta.authHeader === "bearer") outHeaders.set("authorization", `Bearer ${apiKey}`)
-                else outHeaders.set("x-api-key", apiKey)
+                setAuth(outHeaders)
 
               } else if (key === "codex") {
                 const clean = openAIEndpointBase(rawBase)
@@ -407,6 +418,7 @@ export function makeCliPlugin(def) {
                 const root = rootBase(rawBase)
                 const sub = opts.upstreamPath || "/v1internal:streamGenerateContent"
                 const u = new URL(root + sub)
+                if (u.origin !== origin) return refusedOrigin()
                 for (const [k, v] of target.searchParams) if (!["beta", "key"].includes(k.toLowerCase())) u.searchParams.set(k, v)
                 u.searchParams.set("alt", "sse")
                 outUrl = u.href
@@ -415,7 +427,6 @@ export function makeCliPlugin(def) {
                   ? shapeGeminiCliBody(rawBody, { sessionKey, project, model: extractModel(rawBody, target) })
                   : shapeAntigravityBody(rawBody, { version: currentVersion(), sessionKey, project, model: extractModel(rawBody, target) })
                 outBody = shaped.bodyString
-                const authHeader = opts.authHeader === "x-goog-api-key" || meta.authHeader === "x-goog-api-key" ? "x-goog-api-key" : "bearer"
                 outHeaders = key === "geminiCli"
                   ? applyGeminiCliHeaders(incomingHeaders, shaped.meta, profileOpts({ apiKey, authHeader }))
                   : applyAntigravityHeaders(incomingHeaders, shaped.meta, profileOpts({ apiKey, authHeader }))
@@ -430,13 +441,12 @@ export function makeCliPlugin(def) {
                   bodyString: rawBody,
                   url: outUrl,
                   gzip: opts.gzip !== false,
-                  useBearer: opts.useBearer !== false,
+                  useBearer: authHeader === "authorization",
                 }))
                 outHeaders = packed.headers
                 outBody = packed.body
               }
 
-              outHeaders.delete(SESSION_BRIDGE_HEADER)
               return fetch(outUrl, {
                 method: "POST",
                 headers: outHeaders,

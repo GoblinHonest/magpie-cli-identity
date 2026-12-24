@@ -7,6 +7,7 @@
 
 import crypto from "node:crypto"
 import { signCCH } from "./cch.mjs"
+import { stripInternalHeaders, applyExtraHeaders } from "./cli-shapes.mjs"
 
 export const BETA = {
   code: "claude-code-20250219",
@@ -483,7 +484,7 @@ export async function shapeMessagesBody(input, opts = {}) {
 }
 
 export function applyClaudeCodeHeaders(hIn, meta, opts = {}) {
-  const h = new Headers(hIn)
+  const h = stripInternalHeaders(hIn)
   const set = (k, v) => h.set(k, v)
   const del = (k) => h.delete(k)
   set("content-type", "application/json")
@@ -515,16 +516,6 @@ export function applyClaudeCodeHeaders(hIn, meta, opts = {}) {
     set("x-claude-code-sandy-plover", "[]")
     set("x-client-request-id", crypto.randomUUID())
   }
-  del("connection")
-  // Strip hop-by-hop, magpie-internal and caller auth headers; the caller sets the one chosen auth header.
-  for (const k of Array.from(h.keys())) {
-    if (k.startsWith("x-magpie-") || k === "x-cli-profile-session" || k === "cookie" || k === "host" || k === "content-length" || k === "connection" || k === "authorization" || k === "x-api-key") del(k)
-  }
-  if (opts.extraHeaders && typeof opts.extraHeaders === "object") {
-    const protectedKeys = new Set(["authorization", "x-api-key", "user-agent", "host", "content-length", "content-type", "anthropic-beta"])
-    for (const [k, v] of Object.entries(opts.extraHeaders)) {
-      if (!protectedKeys.has(k.toLowerCase()) && v !== undefined && v !== null) set(k, String(v))
-    }
-  }
+  applyExtraHeaders(h, opts.extraHeaders, "anthropic-beta")
   return h
 }

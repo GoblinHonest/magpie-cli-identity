@@ -18,6 +18,7 @@ const TARGETS_6 = [
   "win32-arm64", "win32-x64",
 ]
 const MAX_RELEASE_BYTES = 256 * 1024
+const RETRY_MS = 15 * 60_000
 
 export const VERSION_SPECS = {
   claudeCode: {
@@ -190,24 +191,39 @@ export class VersionManager {
 
   start() {
     if (this.fixed || this.timer) return
-    this.timer = setInterval(() => { this.refresh().catch(() => {}) }, this.refreshMs)
+    this._schedule(1500)
+  }
+
+  _schedule(delay) {
+    this.stop()
+    this.timer = setTimeout(() => { this.refresh().catch(() => {}) }, delay)
     if (this.timer.unref) this.timer.unref()
-    const kick = setTimeout(() => { this.refresh().catch(() => {}) }, 1500)
-    if (kick.unref) kick.unref()
   }
 
   stop() {
-    if (this.timer) { clearInterval(this.timer); this.timer = null }
+    if (this.timer) { clearTimeout(this.timer); this.timer = null }
+  }
+
+  _nextDelay(now) {
+    // A failed attempt takes precedence even when an older success is cached.
+    if (this.lastError) return this.lastAttemptAt + RETRY_MS - now
+    return this.checkedAt ? this.checkedAt + this.refreshMs - now : 0
   }
 
   async refresh(force = false) {
     if (this.fixed) return this.cliVersion
     if (this.inflight) return this.inflight
-    if (!force && this.checkedAt && Date.now() - this.checkedAt < this.refreshMs) return this.version
-    // After a failure retry after 15 min rather than waiting a full cycle.
-    if (!force && !this.checkedAt && this.lastAttemptAt && Date.now() - this.lastAttemptAt < 15 * 60_000) return this.version
-    this.lastAttemptAt = Date.now()
-    this.inflight = this._fetchAndApply().finally(() => { this.inflight = null })
+    const now = Date.now()
+    const delay = this._nextDelay(now)
+    if (!force && delay > 0) {
+      if (this.timer) this._schedule(delay)
+      return this.version
+    }
+    this.lastAttemptAt = now
+    this.inflight = this._fetchAndApply().finally(() => {
+      this.inflight = null
+      if (this.timer) this._schedule(this._nextDelay(Date.now()))
+    })
     return this.inflight
   }
 
@@ -249,16 +265,16 @@ export class VersionManager {
           if (ver) this.lastSource = "npm"
         } catch (e) { errs.push(e?.message || String(e)) }
       }
-      this.checkedAt = Date.now()
       if (!ver) {
         this.lastError = `CLI release refresh failed verification (${errs.join("; ") || "metadata mismatch"}); kept ${this.version}`
         return this.version
       }
+      this.checkedAt = Date.now()
+      this.lastError = ""
       if (ver !== this.version) {
         this.version = ver
         if (this.onChange) this.onChange(this.snapshot())
       }
-      this.lastError = ""
       this._saveCache()
       return this.version
     } catch (e) {

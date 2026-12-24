@@ -60,21 +60,26 @@ export function sessionSeedFrom(input) {
   return "default"
 }
 
-function stripInternalHeaders(hIn) {
+function isInternalHeader(k) {
+  return k.startsWith("x-magpie-") || k === "x-cli-profile-session" || k === "cookie" || k === "host" ||
+    k === "content-length" || k === "connection" || k === "proxy-authorization" || k === "authorization" ||
+    k === "x-api-key" || k === "x-goog-api-key"
+}
+
+export function stripInternalHeaders(hIn) {
   const h = new Headers(hIn)
   for (const k of Array.from(h.keys())) {
-    if (k.startsWith("x-magpie-") || k === "x-cli-profile-session" || k === "cookie" || k === "host" || k === "content-length" || k === "connection" || k === "authorization" || k === "x-api-key" || k === "x-goog-api-key") {
-      h.delete(k)
-    }
+    if (isInternalHeader(k)) h.delete(k)
   }
   return h
 }
 
-function applyExtraHeaders(h, extra) {
+export function applyExtraHeaders(h, extra, protectedHeader) {
   if (!extra || typeof extra !== "object") return
-  const protectedKeys = new Set(["authorization", "x-api-key", "x-goog-api-key", "user-agent", "host", "content-length", "content-type"])
   for (const [k, v] of Object.entries(extra)) {
-    if (!protectedKeys.has(k.toLowerCase())) h.set(k, String(v))
+    const name = k.toLowerCase()
+    if (isInternalHeader(name) || name === "user-agent" || name === "content-type" || name === protectedHeader) continue
+    if (v !== undefined && v !== null) h.set(k, String(v))
   }
 }
 

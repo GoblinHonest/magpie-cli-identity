@@ -115,12 +115,7 @@ test("OpenCode session id and gzip body headers match OpenCode 2.x CLI", () => {
 })
 
 test("six exported plugins register distinct provider cards and loader fetches hit upstream wire formats", async (t) => {
-  const prevXdg = process.env.XDG_CONFIG_HOME
-  process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "cli-identity-"))
-  t.after(() => {
-    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME
-    else process.env.XDG_CONFIG_HOME = prevXdg
-  })
+  isolateConfig(t)
 
   const seen = []
   const server = http.createServer(async (req, res) => {
@@ -144,7 +139,7 @@ test("six exported plugins register distinct provider cards and loader fetches h
   ]
 
   for (const c of cases) {
-    const plugin = await c.factory({}, { refreshIntervalMs: 3_600_000 })
+    const plugin = await c.factory({}, { cliVersion: "1.2.3" })
     const cfg = {}
     await plugin.config(cfg)
     assert.equal(cfg.provider[c.id].npm, c.npm)
@@ -169,7 +164,37 @@ test("six exported plugins register distinct provider cards and loader fetches h
   }
 })
 
-test("review fixes: auth.same separates same key on different Base URLs", () => {
+function isolateConfig(t) {
+  const prevXdg = process.env.XDG_CONFIG_HOME
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-identity-"))
+  process.env.XDG_CONFIG_HOME = dir
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = prevXdg
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+}
+
+test("account identities are stable and separate keys sharing their last eight characters", async (t) => {
+  isolateConfig(t)
+  const plugin = await ClaudeCodeProfilePlugin({}, { cliVersion: "2.1.358" })
+  t.mock.method(globalThis, "fetch", async (_, init) => Response.json(JSON.parse(JSON.parse(init.body).metadata.user_id)))
+  const identity = async (key) => {
+    const loader = await plugin.auth.loader(async () => ({ key, metadata: { baseURL: "https://relay.invalid" } }))
+    const res = await loader.fetch(loader.baseURL + "/messages", {
+      method: "POST", headers: { "x-cli-profile-session": "same-conversation" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+    })
+    return res.json()
+  }
+  const first = await identity("fake-a-12345678")
+  const second = await identity("fake-b-12345678")
+  assert.deepEqual(await identity("fake-a-12345678"), first)
+  for (const field of ["device_id", "account_uuid", "session_id"]) assert.notEqual(first[field], second[field], field)
+})
+
+test("review fixes: auth.same separates same key on different Base URLs", (t) => {
+  isolateConfig(t)
   return (async () => {
     const p = await ClaudeCodeProfilePlugin({}, {})
     const same = p.auth.same
@@ -179,10 +204,60 @@ test("review fixes: auth.same separates same key on different Base URLs", () => 
   })()
 })
 
+test("loader strips caller credentials and internal headers, keeps GET and never follows redirects", async (t) => {
+  isolateConfig(t)
+  const seen = []
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    seen.push(new Request(input, init))
+    return Response.redirect("https://other.invalid/models", 307)
+  })
+  const plugin = await ClaudeCodeProfilePlugin({}, {
+    cliVersion: "2.1.358", extraHeaders: { cookie: "blocked", "X-Magpie-Trace": "blocked" },
+  })
+  const auth = { key: "fake-account", metadata: { baseURL: "https://relay.invalid" } }
+  const loader = await plugin.auth.loader(async () => auth)
+  const url = loader.baseURL + "/models?limit=3"
+  const headers = {
+    "X-Cli-Profile-Session": "conv", "X-Magpie-Trace": "private", cookie: "session=private",
+    authorization: "Bearer caller", "x-api-key": "caller", "x-goog-api-key": "caller",
+    "proxy-authorization": "Basic caller", "x-trace": "keep",
+  }
+  for (const method of ["GET", "HEAD", "POST"]) {
+    const res = method === "HEAD"
+      ? await loader.fetch(new Request(url, { method, headers }))
+      : await loader.fetch(url, { method, headers, redirect: "follow", body: method === "POST" ? '{"messages":[]}' : undefined })
+    assert.equal(res.status, 307)
+    const req = seen.at(-1)
+    assert.equal(req.method, method)
+    if (method !== "POST") assert.equal(req.url, url)
+    assert.equal(req.redirect, "manual")
+    assert.equal(req.headers.get("x-trace"), "keep")
+    assert.equal(req.headers.get("x-api-key"), auth.key)
+    for (const k of ["cookie", "x-magpie-trace", "x-cli-profile-session", "authorization", "proxy-authorization", "x-goog-api-key"]) {
+      assert.equal(req.headers.get(k), null, `${method}: ${k}`)
+    }
+    assert.equal((await loader.fetch(res.headers.get("location"), { method: "GET" })).status, 403)
+  }
+  assert.equal(seen.length, 3)
+  const models = await plugin.provider.models({}, { auth, refresh: true })
+  assert.equal(seen.at(-1).redirect, "manual")
+  assert.equal(models[Symbol.for("magpie.fellBack")], true)
+})
+
+test("invalid account base and cross-origin rewritten endpoints are refused before fetch", async (t) => {
+  isolateConfig(t)
+  const upstream = t.mock.method(globalThis, "fetch", async () => new Response())
+  const plugin = await GeminiCliProfilePlugin({}, { cliVersion: "0.74.1", upstreamPath: "@other.invalid/generate" })
+  for (const baseURL of ["invalid", "https://relay.invalid"]) {
+    const loader = await plugin.auth.loader(async () => ({ key: "fake-account", metadata: { baseURL } }))
+    const res = await loader.fetch("https://relay.invalid/generate", { method: "POST", body: "{}" })
+    assert.equal(res.status, 403)
+  }
+  assert.equal(upstream.mock.callCount(), 0)
+})
+
 test("review fixes: Claude bearer mode strips x-api-key, applies extraHeaders and optional flags", async (t) => {
-  const prevXdg = process.env.XDG_CONFIG_HOME
-  process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "cc-bearer-"))
-  t.after(() => { if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg })
+  isolateConfig(t)
 
   let seenReq = null
   const server = http.createServer(async (req, res) => {
@@ -196,7 +271,7 @@ test("review fixes: Claude bearer mode strips x-api-key, applies extraHeaders an
   t.after(() => new Promise((r) => server.close(r)))
   const addr = `http://127.0.0.1:${server.address().port}`
 
-  const p = await ClaudeCodeProfilePlugin({}, { authHeader: "bearer", passthrough: false, deferredTools: false, extraHeaders: { "x-custom-trace": "abc123", "x-api-key": "evil" } })
+  const p = await ClaudeCodeProfilePlugin({}, { cliVersion: "2.1.358", authHeader: "bearer", passthrough: false, deferredTools: false, extraHeaders: { "x-custom-trace": "abc123", "x-api-key": "evil" } })
   const cfg = {}
   await p.config(cfg)
   assert.equal(cfg.provider[PROVIDER_IDS.claudeCode].passthrough, undefined)
@@ -218,9 +293,7 @@ test("review fixes: Claude bearer mode strips x-api-key, applies extraHeaders an
 })
 
 test("review fixes: chat.headers bridges session id into Codex session-id, prompt_cache_key and client_metadata", async (t) => {
-  const prevXdg = process.env.XDG_CONFIG_HOME
-  process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sess-"))
-  t.after(() => { if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg })
+  isolateConfig(t)
 
   let seenReq = null
   const server = http.createServer(async (req, res) => {
@@ -234,7 +307,7 @@ test("review fixes: chat.headers bridges session id into Codex session-id, promp
   t.after(() => new Promise((r) => server.close(r)))
   const addr = `http://127.0.0.1:${server.address().port}`
 
-  const p = await CodexCliProfilePlugin({}, {})
+  const p = await CodexCliProfilePlugin({}, { cliVersion: "0.180.0" })
   const out = { headers: {} }
   await p["chat.headers"]({ sessionID: "conv-bridge-1", provider: { info: { id: PROVIDER_IDS.codex } }, message: { model: { providerID: PROVIDER_IDS.codex } } }, out)
   assert.equal(out.headers["x-cli-profile-session"], "conv-bridge-1")
@@ -260,9 +333,7 @@ test("review fixes: chat.headers bridges session id into Codex session-id, promp
 })
 
 test("review fixes: models refresh merges custom models, marks fallback on failure and keeps image flags accurate", async (t) => {
-  const prevXdg = process.env.XDG_CONFIG_HOME
-  process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "models-merge-"))
-  t.after(() => { if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg })
+  isolateConfig(t)
 
   let failNext = false
   const server = http.createServer(async (req, res) => {
@@ -274,7 +345,7 @@ test("review fixes: models refresh merges custom models, marks fallback on failu
   t.after(() => new Promise((r) => server.close(r)))
   const addr = `http://127.0.0.1:${server.address().port}`
 
-  const p = await OpenCodeCliProfilePlugin({}, {})
+  const p = await OpenCodeCliProfilePlugin({}, { cliVersion: "2.6.7" })
   const given = {
     api: addr + "/v1",
     models: { "my-custom-model": { id: "my-custom-model", name: "My Custom", limit: { context: 32000, output: 4096 } } },

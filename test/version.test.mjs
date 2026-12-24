@@ -60,3 +60,64 @@ test("VersionManager fixed version overrides refresh and builtin is Aether CPA b
   assert.equal(BUILTIN_CLI_VERSION, "2.1.354")
   vm.stop()
 })
+
+test("failed verification retries after 15 minutes and only successful checks reset refreshMs", async (t) => {
+  const clock = t.mock.timers
+  clock.enable({ apis: ["Date"], now: 1_000_000 })
+  const retryMs = 15 * 60_000
+  const refreshMs = 24 * 60 * 60_000
+  let calls = 0
+  const vm = new VersionManager({
+    refreshMs,
+    fetchImpl: async () => {
+      calls++
+      if (calls === 1) return fakeFetch({})()
+      if (calls === 3) return fakeFetch({}, 503)()
+      return fakeFetch(goodRelease("2.1.358"))()
+    },
+  })
+  await vm.refresh()
+  assert.equal(vm.checkedAt, 0)
+  assert.equal(vm.lastAttemptAt, Date.now())
+  assert.match(vm.lastError, /verification/)
+  clock.tick(retryMs - 1)
+  await vm.refresh()
+  assert.equal(calls, 1)
+  clock.tick(1)
+  assert.equal(await vm.refresh(), "2.1.358")
+  const verified = Date.now()
+  assert.equal(vm.checkedAt, verified)
+  assert.equal(vm.lastError, "")
+  clock.tick(refreshMs - 1)
+  await vm.refresh()
+  assert.equal(calls, 2)
+  clock.tick(1)
+  await vm.refresh()
+  assert.equal(vm.checkedAt, verified)
+  assert.match(vm.lastError, /503/)
+  clock.tick(retryMs - 1)
+  await vm.refresh()
+  assert.equal(calls, 3)
+  clock.tick(1)
+  await vm.refresh()
+  assert.equal(vm.checkedAt, Date.now())
+  assert.equal(vm.lastError, "")
+})
+
+test("background refresh retries a failure without waiting for the daily timer", async (t) => {
+  const clock = t.mock.timers
+  clock.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 1_000_000 })
+  const vm = new VersionManager({ fetchImpl: fakeFetch({}, 503) })
+  t.after(() => vm.stop())
+  vm.start()
+  clock.tick(1500)
+  await vm.inflight
+  assert.match(vm.lastError, /503/)
+  vm.fetchImpl = fakeFetch(goodRelease("2.1.358"))
+  clock.tick(15 * 60_000 - 1)
+  assert.equal(vm.cliVersion, BUILTIN_CLI_VERSION)
+  clock.tick(1)
+  await vm.inflight
+  assert.equal(vm.cliVersion, "2.1.358")
+  assert.equal(vm.checkedAt, Date.now())
+})

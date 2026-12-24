@@ -1,7 +1,7 @@
 {
   "name": "magpie-cli-identity",
   "version": "0.2.0",
-  "description": "Magpie provider plugin pack: six CLI-identity relay providers (Claude Code, Codex CLI, Gemini CLI, Antigravity, Grok CLI, OpenCode CLI) with Aether-style version refresh and CPA/Aether wire identity",
+  "description": "Magpie 六合一 CLI 身份模拟插件（Claude Code / Codex CLI / Gemini CLI / Antigravity / Grok CLI / OpenCode CLI），按需刷新版本并还原请求指纹 | Six CLI-identity relay providers for Magpie with on-demand version refresh and CPA/Aether wire fingerprints",
   "type": "module",
   "main": "./index.mjs",
   "exports": {

@@ -355,6 +355,32 @@ export function localDateString(now = new Date()) {
   return `${y}-${m}-${d}`
 }
 
+// countClientCacheMarks counts the prompt-cache breakpoints the caller already
+// placed. Anthropic allows at most four cache_control blocks per request and
+// requires every ttl="1h" breakpoint to come before any ttl="5m" one, in
+// tools -> system -> messages order. Our own identity block sits at the head
+// of system, so marking it unconditionally would push a request with four
+// client marks over the limit and put a 5m mark ahead of the caller's 1h one
+// (Magpie's Responses translation defaults to 1h marks; Claude Code can send
+// them too). The identity block is therefore marked only when the caller
+// marks nothing.
+function countClientCacheMarks(b) {
+  const isMark = (v) => v && typeof v === "object" && v.type === "ephemeral"
+  let n = 0
+  const walk = (blocks) => {
+    if (!Array.isArray(blocks)) return
+    for (const x of blocks) {
+      if (isMark(x?.cache_control)) n++
+      if (x?.type === "tool_result" && Array.isArray(x.content)) walk(x.content)
+    }
+  }
+  if (isMark(b?.cache_control)) n++
+  if (Array.isArray(b?.tools)) for (const t of b.tools) if (isMark(t?.cache_control)) n++
+  if (Array.isArray(b?.system)) for (const s of b.system) if (isMark(s?.cache_control)) n++
+  if (Array.isArray(b?.messages)) for (const m of b.messages) walk(m?.content)
+  return n
+}
+
 // shapeMessagesBody rewrites the JSON body into Claude Code's wire shape and
 // returns { bodyString, meta } so headers and cch are derived from the exact
 // final serialized bytes. Never mutates the caller's object.
@@ -362,6 +388,7 @@ export async function shapeMessagesBody(input, opts = {}) {
   const original = typeof input === "string" ? input : JSON.stringify(input)
   const b = typeof input === "string" ? JSON.parse(input) : structuredClone(input)
   if (!b || typeof b !== "object" || !Array.isArray(b.messages)) return { bodyString: original, meta: { skipped: true } }
+  const clientCacheMarks = countClientCacheMarks(b)
 
   const version = String(opts.version || "2.1.354").trim()
   const entrypoint = String(opts.entrypoint || "cli").trim().toLowerCase() || "cli"
@@ -405,7 +432,7 @@ export async function shapeMessagesBody(input, opts = {}) {
   })
 
   const identityBlock = { type: "text", text: entrypoint === "sdk-cli" ? CC_SDK_IDENTITY : CC_IDENTITY }
-  if (!opts.explicitCache) identityBlock.cache_control = { type: "ephemeral" }
+  if (!opts.explicitCache && clientCacheMarks === 0) identityBlock.cache_control = { type: "ephemeral" }
   const newSystem = [{ type: "text", text: billingText }, identityBlock]
   for (const blk of callerBlocks) newSystem.push(blk)
 

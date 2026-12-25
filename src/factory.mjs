@@ -3,6 +3,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { shapeMessagesBody, applyClaudeCodeHeaders } from "./profile.mjs"
+import { getCatalogManager, PROFILE_PROVIDER } from "./catalog.mjs"
 import { VersionManager, VERSION_SPECS, BUILTIN_CLI_VERSION, STAINLESS_PACKAGE_VERSION, STAINLESS_RUNTIME_VERSION } from "./version.mjs"
 import {
   trimSlash, openAIBase, rootBase, sessionSeedFrom, sha1Hex, sha256Hex, stripInternalHeaders,
@@ -65,32 +66,155 @@ function refusedOrigin() {
   return new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "refused cross-origin request" } }), { status: 403 })
 }
 
-function modelImage(m) {
-  if (typeof m?.image === "boolean") return m.image
-  if (Array.isArray(m?.modalities?.input)) return m.modalities.input.includes("image")
-  return false
+const DEFAULT_CONTEXT = 200000
+const DEFAULT_OUTPUT = 64000
+
+function positiveInt(v) {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined
 }
 
-function modelEntry(m, baseForModels, npm) {
-  const limit = m.limit || { context: m.context || 200000, output: m.output || 64000 }
-  const image = modelImage(m)
-  const reasoning = m.reasoning !== false
-  return {
-    name: m.name || m.id,
+function firstPositive(...values) {
+  for (const v of values) {
+    const n = positiveInt(v)
+    if (n !== undefined) return n
+  }
+  return undefined
+}
+
+function firstBoolean(...values) {
+  for (const v of values) if (typeof v === "boolean") return v
+  return undefined
+}
+
+function stringList(v) {
+  if (!Array.isArray(v)) return undefined
+  const out = v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+  return out.length ? out : undefined
+}
+
+function hasImageModality(v) {
+  return Array.isArray(v) && v.some((x) => typeof x === "string" && x.trim().toLowerCase() === "image")
+}
+
+function effortList(raw) {
+  if (!Array.isArray(raw)) return undefined
+  const out = []
+  for (const item of raw) {
+    const value = typeof item === "string" ? item : (item && typeof item === "object" ? item.effort ?? item.level : undefined)
+    if (typeof value === "string" && value.trim() && !out.includes(value.trim())) out.push(value.trim())
+  }
+  return out.length ? out : undefined
+}
+
+function relayEfforts(m) {
+  if (!m || typeof m !== "object") return undefined
+  if (Array.isArray(m.reasoning_options)) {
+    const out = []
+    for (const o of m.reasoning_options) {
+      if (o && typeof o === "object" && o.type === "effort" && Array.isArray(o.values)) {
+        for (const v of o.values) if (typeof v === "string" && v.trim() && !out.includes(v.trim())) out.push(v.trim())
+      }
+    }
+    if (out.length) return out
+  }
+  for (const raw of [m.supported_reasoning_levels, m.reasoning_levels, m.reasoning?.supported_efforts, m.supported_efforts]) {
+    const list = effortList(raw)
+    if (list) return list
+  }
+  return undefined
+}
+
+function relayImage(m) {
+  if (!m || typeof m !== "object") return undefined
+  const direct = firstBoolean(m.image, m.supports_vision, m.vision, m.supports_images, m.capabilities?.vision)
+  if (direct !== undefined) return direct
+  if (hasImageModality(m.modalities?.input) || hasImageModality(m.architecture?.input_modalities) ||
+      hasImageModality(m.input_modalities) || hasImageModality(m.modalities) || hasImageModality(m.input_types)) return true
+  return undefined
+}
+
+function relayReasoning(m) {
+  if (!m || typeof m !== "object") return undefined
+  const direct = firstBoolean(m.reasoning, m.thinking, m.supports_reasoning, m.capabilities?.reasoning)
+  if (direct !== undefined) return direct
+  if (m.reasoning && typeof m.reasoning === "object") {
+    if (typeof m.reasoning.default_enabled === "boolean") return m.reasoning.default_enabled
+    if (effortList(m.reasoning.supported_efforts)) return true
+  }
+  if (Array.isArray(m.supported_parameters) && m.supported_parameters.some((p) => ["reasoning", "include_reasoning", "reasoning_effort"].includes(p))) return true
+  if (relayEfforts(m)) return true
+  return undefined
+}
+
+function catalogVariants(cat) {
+  if (!cat || !Array.isArray(cat.reasoning_options)) return undefined
+  const out = []
+  for (const o of cat.reasoning_options) {
+    if (o?.type === "effort" && Array.isArray(o.values)) {
+      for (const v of o.values) if (typeof v === "string" && v.trim() && !out.includes(v.trim())) out.push(v.trim())
+    }
+  }
+  return out.length ? Object.fromEntries(out.map((v) => [v, {}])) : undefined
+}
+
+function modelEntry(m, baseForModels, npm, catalogMeta = null) {
+  const cat = catalogMeta && typeof catalogMeta === "object" ? catalogMeta : null
+  const relayLimit = m?.limit && typeof m.limit === "object" ? m.limit : {}
+  const limit = {
+    context: firstPositive(cat?.limit?.context, relayLimit.context, m?.context) ?? DEFAULT_CONTEXT,
+    output: firstPositive(cat?.limit?.output, relayLimit.output, m?.output) ?? DEFAULT_OUTPUT,
+  }
+  const catInput = stringList(cat?.modalities?.input)
+  const relayInput = stringList(m?.modalities?.input)
+  let image
+  if (cat) {
+    if (catInput) image = hasImageModality(catInput)
+    else if (typeof cat.attachment === "boolean") image = cat.attachment
+  }
+  if (image === undefined) image = typeof m?.image === "boolean" ? m.image : false
+  const input = catInput || relayInput || (image ? ["text", "image"] : ["text"])
+  const output = stringList(cat?.modalities?.output) || stringList(m?.modalities?.output) || ["text"]
+  const reasoning = typeof cat?.reasoning === "boolean"
+    ? cat.reasoning
+    : (typeof m?.reasoning === "boolean" ? m.reasoning : false)
+  let variants
+  if (m?.variants && typeof m.variants === "object" && !Array.isArray(m.variants) && Object.keys(m.variants).length) {
+    variants = { ...m.variants }
+  } else {
+    variants = catalogVariants(cat)
+    if (!variants) {
+      const efforts = Array.isArray(m?.reasoningOptions) ? m.reasoningOptions : relayEfforts(m)
+      if (efforts?.length) variants = Object.fromEntries(efforts.map((v) => [v, {}]))
+    }
+  }
+  const attachment = typeof cat?.attachment === "boolean" ? cat.attachment : image
+  const toolCall = typeof cat?.tool_call === "boolean" ? cat.tool_call : m?.tool_call !== false
+  const temperature = typeof cat?.temperature === "boolean" ? cat.temperature : (m?.temperature ?? true)
+  const name = (typeof m?.name === "string" && m.name && m.name !== m.id ? m.name : "") || cat?.name || m?.name || m?.id
+  const inputCaps = { text: false, image: false }
+  for (const mode of input) if (typeof mode === "string" && mode) inputCaps[mode] = true
+  const outputCaps = {}
+  for (const mode of output) if (typeof mode === "string" && mode) outputCaps[mode] = true
+  if (!Object.keys(outputCaps).length) outputCaps.text = true
+  const entry = {
+    name,
     limit,
     reasoning,
-    tool_call: true,
-    modalities: { input: image ? ["text", "image"] : ["text"], output: ["text"] },
+    tool_call: toolCall,
+    modalities: { input, output },
     capabilities: {
-      temperature: m.temperature ?? true,
+      temperature,
       reasoning,
-      toolcall: true,
-      attachment: image,
-      input: { text: true, image },
-      output: { text: true },
+      toolcall: toolCall,
+      attachment,
+      input: inputCaps,
+      output: outputCaps,
     },
     api: { id: m.id, url: baseForModels, npm },
   }
+  if (variants) entry.variants = variants
+  return entry
 }
 
 function normalizeModelList(rawText) {
@@ -99,17 +223,36 @@ function normalizeModelList(rawText) {
   if (!arr || !arr.length) return null
   const out = []
   for (const m of arr) {
-    const id = typeof m === "string" ? m : String(m?.id || m?.name || "").replace(/^models\//, "").trim()
+    if (typeof m === "string") {
+      const id = m.replace(/^models\//, "").trim()
+      if (id) out.push({ id, name: id })
+      continue
+    }
+    if (!m || typeof m !== "object") continue
+    const id = String(m.id || m.name || "").replace(/^models\//, "").trim()
     if (!id) continue
-    const image = typeof m === "object" ? (m.image ?? m.supports_vision ?? m.vision ?? (Array.isArray(m.modalities?.input) && m.modalities.input.includes("image"))) : false
-    out.push({
+    const context = firstPositive(
+      m.context_window, m.contextWindow, m.max_input_tokens, m.context_length, m.contextLength,
+      m.top_provider?.context_length, m.limit?.context, m.capabilities?.limits?.context_window, m.capabilities?.limits?.context,
+    )
+    const output = firstPositive(
+      m.max_output_tokens, m.maxOutputTokens, m.max_completion_tokens, m.max_tokens,
+      m.top_provider?.max_completion_tokens, m.limit?.output,
+      m.capabilities?.limits?.max_output_tokens, m.capabilities?.limits?.output,
+    )
+    const row = {
       id,
-      name: (typeof m === "object" && (m.display_name || m.displayName || m.name)) || id,
-      context: Number(m?.context_window ?? m?.contextWindow ?? m?.max_input_tokens ?? 200000) || 200000,
-      output: Number(m?.max_output_tokens ?? m?.max_tokens ?? 64000) || 64000,
-      reasoning: typeof m === "object" ? (m.reasoning ?? m.thinking ?? true) : true,
-      image: image === true,
-    })
+      name: m.display_name || m.displayName || (typeof m.name === "string" && m.name) || id,
+    }
+    if (context !== undefined) row.context = context
+    if (output !== undefined) row.output = output
+    const reasoning = relayReasoning(m)
+    if (reasoning !== undefined) row.reasoning = reasoning
+    const image = relayImage(m)
+    if (image !== undefined) row.image = image
+    const efforts = relayEfforts(m)
+    if (efforts) row.reasoningOptions = efforts
+    out.push(row)
   }
   return out.length ? out : null
 }
@@ -130,6 +273,11 @@ export function makeCliPlugin(def) {
     const ownOpts = (allOpts.profiles && typeof allOpts.profiles[key] === "object" ? allOpts.profiles[key] : {})
     const opts = { ...allOpts, ...ownOpts }
     const cacheDir = path.join(magpieConfigDir(), "plugins", "cli-identity")
+    const catalog = opts.catalog === false ? null : getCatalogManager({
+      cacheFile: path.join(cacheDir, "models-dev-catalog.json"),
+      refreshMs: opts.catalogRefreshMs || 7 * 24 * 60 * 60 * 1000,
+    })
+    const catalogMeta = (id) => catalog ? catalog.lookup(id, providerId) : null
 
     // Version manager is created on demand (restoring its cache synchronously)
     // and its background refresh timer only starts once THIS provider is used,
@@ -176,7 +324,7 @@ export function makeCliPlugin(def) {
     })
 
     const configModelEntry = (m) => {
-      const e = modelEntry(m, "", npm)
+      const e = modelEntry(m, "", npm, catalogMeta(m.id))
       delete e.api
       return e
     }
@@ -232,18 +380,20 @@ export function makeCliPlugin(def) {
           const configured = optionModels()
 
           // Last vendor list fetched for this account Base URL, kept on disk.
+          // v2 records carry only what the relay actually returned, so old
+          // generic-default caches from earlier versions are ignored.
           const cacheFile = path.join(cacheDir, `${key}-models-${sha1Tag(base)}.json`)
           let cachedList = null
           try {
             const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8"))
-            if (Array.isArray(raw) && raw.length) cachedList = raw
+            if (raw?.version === 2 && Array.isArray(raw.models) && raw.models.length) cachedList = raw.models
           } catch {}
 
           // Local-only query (ctx.local): serve what is already on this machine
           // (cached vendor list + user-configured models + given.models),
           // never any built-in model id.
           const localFallback = {}
-          for (const m of (cachedList || [])) localFallback[m.id] = modelEntry(m, modelBase, npm)
+          for (const m of (cachedList || [])) localFallback[m.id] = modelEntry(m, modelBase, npm, catalogMeta(m.id))
           for (const [id, m] of Object.entries(given?.models || {})) {
             localFallback[id] = {
               ...(localFallback[id] || {}),
@@ -254,13 +404,15 @@ export function makeCliPlugin(def) {
           for (const m of configured) {
             localFallback[m.id] = localFallback[m.id]
               ? { ...localFallback[m.id], name: m.name || localFallback[m.id].name }
-              : modelEntry(m, modelBase, npm)
+              : modelEntry(m, modelBase, npm, catalogMeta(m.id))
           }
 
           if (ctx?.local || !apiKey || opts.discoverModels === false) return localFallback
+          if (catalog) catalog.start()
 
           // Ask the relay for its real model ids. Never seed built-in model ids.
           let fetched = null
+          let modelsUnsupported = false
           try {
             const ctrl = new AbortController()
             const t = setTimeout(() => ctrl.abort(), 12_000)
@@ -283,21 +435,40 @@ export function makeCliPlugin(def) {
               }
               const res = await fetch(url, { signal: ctrl.signal, headers: h, redirect: "manual" })
               if (res.ok) fetched = normalizeModelList(await res.text())
+              else if ([404, 405, 501].includes(res.status)) modelsUnsupported = true
             } finally { clearTimeout(t) }
           } catch {}
 
           if (fetched) {
-            // Exactly the ids the relay returned, as it named them.
+            // Exactly the ids the relay returned, as it named them; capability
+            // metadata comes from models.dev when the id resolves there.
             const out = {}
-            for (const m of fetched) out[m.id] = modelEntry(m, modelBase, npm)
+            for (const m of fetched) out[m.id] = modelEntry(m, modelBase, npm, catalogMeta(m.id))
             for (const m of configured) {
-              if (!out[m.id]) out[m.id] = modelEntry(m, modelBase, npm)
+              if (!out[m.id]) out[m.id] = modelEntry(m, modelBase, npm, catalogMeta(m.id))
             }
             try {
               fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
-              fs.writeFileSync(cacheFile, JSON.stringify(fetched), { mode: 0o600 })
+              fs.writeFileSync(cacheFile, JSON.stringify({ version: 2, fetchedAt: Date.now(), models: fetched }), { mode: 0o600 })
             } catch {}
             return out
+          }
+
+          // Relay has no /models endpoint at all (404/405/501): fall back to
+          // the official models.dev list for this profile when nothing local
+          // is known yet. Transient failures below keep the fellBack behavior.
+          if (modelsUnsupported && opts.catalogList !== false && catalog && !cachedList?.length && !Object.keys(given?.models || {}).length) {
+            const listed = catalog.listModels(PROFILE_PROVIDER[key])
+            if (listed.length) {
+              const out = {}
+              for (const cm of listed) {
+                out[cm.id] = modelEntry({ ...cm, id: cm.id }, modelBase, npm, cm)
+              }
+              for (const m of configured) {
+                if (!out[m.id]) out[m.id] = modelEntry(m, modelBase, npm, catalogMeta(m.id))
+              }
+              return out
+            }
           }
 
           // Relay list unreachable: give magpie the last real list (or user's

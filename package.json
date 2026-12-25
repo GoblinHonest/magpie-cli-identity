@@ -41,7 +41,7 @@
   },
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.mjs && node --check src/factory.mjs && node --check src/profile.mjs && node --check src/cli-shapes.mjs && node --check src/cch.mjs && node --check src/version.mjs && node --test"
+    "check": "node --check index.mjs && node --check src/factory.mjs && node --check src/profile.mjs && node --check src/cli-shapes.mjs && node --check src/cch.mjs && node --check src/version.mjs && node --check src/catalog.mjs && node --test"
   },
   "magpie": {
     "name": "CLI Identity (6 家 CLI 画像供应商)",

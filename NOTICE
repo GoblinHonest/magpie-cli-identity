@@ -11,3 +11,10 @@ Npm release verification for @anthropic-ai/claude-code is adapted from Aether:
 
 The Claude Code request transformation logic in this package is MIT-licensed;
 CLIProxyAPI's upstream LICENSE is reproduced in THIRD_PARTY_NOTICES.md.
+
+Model capability metadata in src/catalog-data.json is derived from models.dev:
+
+  https://github.com/anomalyco/models.dev
+  MIT License — Copyright (c) 2025 models.dev
+
+models.dev's MIT LICENSE is reproduced in THIRD_PARTY_NOTICES.md.

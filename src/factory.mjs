@@ -123,7 +123,7 @@ async function readBodyString(input, init) {
 }
 
 export function makeCliPlugin(def) {
-  const { key, providerId, labelZh, labelEn, npm, defaultBase, defaultModels } = def
+  const { key, providerId, labelZh, labelEn, npm, defaultBase } = def
 
   const buildPlugin = async (_input, pkgOptions = {}) => {
     const allOpts = { ...loadPluginOptions(), ...(pkgOptions || {}) }
@@ -181,12 +181,16 @@ export function makeCliPlugin(def) {
       return e
     }
 
+    const optionModels = () => Array.isArray(opts.models) && opts.models.length
+      ? opts.models.map((m) => typeof m === "string" ? { id: m, name: m } : { ...m, id: String(m.id || m.name || ""), name: m.name || m.id }).filter((m) => m.id)
+      : []
+
     return {
       config: async (cfg) => {
         cfg.provider ??= {}
         const base = fmtBase(opts.defaultBaseURL || defaultBase)
         const models = {}
-        for (const m of defaultModels) models[m.id] = configModelEntry(m)
+        for (const m of optionModels()) models[m.id] = configModelEntry(m)
         const entry = {
           name: opts.name || (labelZh || labelEn),
           npm,
@@ -225,13 +229,9 @@ export function makeCliPlugin(def) {
           const metaBase = meta.baseURL || meta.baseUrl || ""
           const base = fmtBase(metaBase || given?.api || opts.defaultBaseURL || defaultBase)
           const modelBase = def.protocolKind === "anthropic" ? base : (def.protocolKind === "gemini" ? rootBase(base) : openAIBase(base))
-          const configured = Array.isArray(opts.models) && opts.models.length
-            ? opts.models.map((m) => typeof m === "string" ? { id: m, name: m, context: 200000, output: 64000 } : m)
-            : []
-          const defaultIds = new Set(defaultModels.map((m) => m.id))
-          // Last vendor list fetched for this account Base URL, kept on disk
-          // so non-refresh listings (e.g. right after a restart) don't fall
-          // back to our short built-in defaults before magpie's own cache.
+          const configured = optionModels()
+
+          // Last vendor list fetched for this account Base URL, kept on disk.
           const cacheFile = path.join(cacheDir, `${key}-models-${sha1Tag(base)}.json`)
           let cachedList = null
           try {
@@ -239,72 +239,71 @@ export function makeCliPlugin(def) {
             if (Array.isArray(raw) && raw.length) cachedList = raw
           } catch {}
 
-          const out = {}
-          for (const m of (cachedList || defaultModels)) out[m.id] = modelEntry(m, modelBase, npm)
-          for (const m of configured) out[m.id] = { ...(out[m.id] || {}), ...modelEntry(m, modelBase, npm) }
+          // Local-only query (ctx.local): serve what is already on this machine
+          // (cached vendor list + user-configured models + given.models),
+          // never any built-in model id.
+          const localFallback = {}
+          for (const m of (cachedList || [])) localFallback[m.id] = modelEntry(m, modelBase, npm)
           for (const [id, m] of Object.entries(given?.models || {})) {
-            // given.models includes our config() defaults: keep a manual
-            // addition, never force a built-in default over the vendor list.
-            const isBuiltinOnly = defaultIds.has(id) && !(cachedList || []).some((x) => x.id === id)
-            if (isBuiltinOnly && !opts.models?.some?.((x) => (typeof x === "string" ? x : x.id) === id)) continue
-            const prior = out[id]
-            out[id] = {
-              ...(prior || {}),
+            localFallback[id] = {
+              ...(localFallback[id] || {}),
               ...m,
-              api: { ...((prior && prior.api) || {}), ...(m.api || {}), id: m.api?.id || id, url: modelBase, npm },
+              api: { ...((localFallback[id] && localFallback[id].api) || {}), ...(m.api || {}), id: m.api?.id || id, url: modelBase, npm },
             }
           }
-
-          if (ctx?.refresh && apiKey && opts.discoverModels !== false && def.modelsList !== "none") {
-            try {
-              const ctrl = new AbortController()
-              const t = setTimeout(() => ctrl.abort(), 12_000)
-              try {
-                const url = def.protocolKind === "anthropic"
-                  ? anthropicRoot(base) + "/models?limit=100"
-                  : modelBase + "/models"
-                // Do NOT send anthropic-version or claude-cli UA here: an
-                // upstream Magpie gateway treats that pair as Claude Code's
-                // gateway model discovery and rewrites non-Claude ids into
-                // synthetic "anthropic/magpie-<n>" aliases.
-                const h = { accept: "application/json" }
-                if (def.protocolKind === "anthropic") {
-                  if (opts.authHeader === "bearer" || meta.authHeader === "bearer") h["authorization"] = `Bearer ${apiKey}`
-                  else h["x-api-key"] = apiKey
-                  h["user-agent"] = "magpie-cli-identity"
-                } else {
-                  h["authorization"] = `Bearer ${apiKey}`
-                  h["user-agent"] = def.uaHint ? def.uaHint(currentVersion()) : "magpie-cli-identity"
-                }
-                const res = await fetch(url, { signal: ctrl.signal, headers: h, redirect: "manual" })
-                if (res.ok) {
-                  const list = normalizeModelList(await res.text())
-                  if (list) {
-                    // Vendor list is the source of truth: built-in defaults the
-                    // vendor does not serve are NOT injected alongside it.
-                    const merged = {}
-                    for (const m of list) merged[m.id] = modelEntry(m, modelBase, npm)
-                    for (const m of configured) {
-                      merged[m.id] = { ...modelEntry(m, modelBase, npm), name: m.name || merged[m.id]?.name || m.id }
-                    }
-                    for (const [id, m] of Object.entries(given?.models || {})) {
-                      if (defaultIds.has(id) && !merged[id]) continue
-                      if (!merged[id]) merged[id] = m
-                    }
-                    try {
-                      fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
-                      fs.writeFileSync(cacheFile, JSON.stringify(list), { mode: 0o600 })
-                    } catch {}
-                    return merged
-                  }
-                }
-              } finally { clearTimeout(t) }
-            } catch {}
-            // Vendor list failed during an explicit refresh: tell magpie this
-            // is a fallback list so it keeps the last known list state.
-            Object.defineProperty(out, Symbol.for("magpie.fellBack"), { value: true, enumerable: false })
+          for (const m of configured) {
+            localFallback[m.id] = localFallback[m.id]
+              ? { ...localFallback[m.id], name: m.name || localFallback[m.id].name }
+              : modelEntry(m, modelBase, npm)
           }
-          return out
+
+          if (ctx?.local || !apiKey || opts.discoverModels === false) return localFallback
+
+          // Ask the relay for its real model ids. Never seed built-in model ids.
+          let fetched = null
+          try {
+            const ctrl = new AbortController()
+            const t = setTimeout(() => ctrl.abort(), 12_000)
+            try {
+              const url = def.protocolKind === "anthropic"
+                ? anthropicRoot(base) + "/models?limit=100"
+                : modelBase + "/models"
+              // Do NOT send anthropic-version or claude-cli UA here: an
+              // upstream Magpie gateway treats that pair as Claude Code's
+              // gateway model discovery and rewrites non-Claude ids into
+              // synthetic "anthropic/magpie-<n>" aliases.
+              const h = { accept: "application/json" }
+              if (def.protocolKind === "anthropic") {
+                if (opts.authHeader === "bearer" || meta.authHeader === "bearer") h["authorization"] = `Bearer ${apiKey}`
+                else h["x-api-key"] = apiKey
+                h["user-agent"] = "magpie-cli-identity"
+              } else {
+                h["authorization"] = `Bearer ${apiKey}`
+                h["user-agent"] = def.uaHint ? def.uaHint(currentVersion()) : "magpie-cli-identity"
+              }
+              const res = await fetch(url, { signal: ctrl.signal, headers: h, redirect: "manual" })
+              if (res.ok) fetched = normalizeModelList(await res.text())
+            } finally { clearTimeout(t) }
+          } catch {}
+
+          if (fetched) {
+            // Exactly the ids the relay returned, as it named them.
+            const out = {}
+            for (const m of fetched) out[m.id] = modelEntry(m, modelBase, npm)
+            for (const m of configured) {
+              if (!out[m.id]) out[m.id] = modelEntry(m, modelBase, npm)
+            }
+            try {
+              fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
+              fs.writeFileSync(cacheFile, JSON.stringify(fetched), { mode: 0o600 })
+            } catch {}
+            return out
+          }
+
+          // Relay list unreachable: give magpie the last real list (or user's
+          // local models) flagged as fallback so it keeps the prior list.
+          Object.defineProperty(localFallback, Symbol.for("magpie.fellBack"), { value: true, enumerable: false })
+          return localFallback
         },
       },
 

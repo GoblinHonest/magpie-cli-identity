@@ -367,10 +367,16 @@ test("models refresh returns vendor ids without built-in default duplicates, avo
   assert.equal(list["claude-sonnet-5-5"], undefined, "built-in default claude-sonnet-5-5 not injected alongside vendor ids")
   assert.equal(list["claude-opus-5-5"], undefined, "other unserved built-in defaults not injected")
 
-  // Non-refresh call (e.g. after restart / plugin reload) reads the cached vendor list.
+  // Non-refresh (host's ordinary listing) but NOT ctx.local: still fetches from relay.
   const freshPlugin = await ClaudeCodeProfilePlugin({}, { cliVersion: "2.1.354" })
   const nonRefresh = await freshPlugin.provider.models(given, { auth: { key: "sk-test", metadata: { baseURL: addr + "/v1" } } })
-  assert.ok(nonRefresh["claude-code-relay/claude-sonnet-5-5"], "cached vendor list restored on non-refresh call")
+  assert.ok(nonRefresh["claude-code-relay/claude-sonnet-5-5"], "host ordinary listing also fetches real relay list")
+
+  // ctx.local: pure local read, must hit cache and NOT call the network.
+  lastModelsHeaders = {}
+  const localOnly = await freshPlugin.provider.models(given, { local: true, auth: { key: "sk-test", metadata: { baseURL: addr + "/v1" } } })
+  assert.ok(localOnly["claude-code-relay/claude-sonnet-5-5"], "ctx.local serves cached vendor list")
+  assert.equal(Object.keys(lastModelsHeaders).length, 0, "ctx.local made no network request")
 
   failNext = true
   const fb = await p.provider.models(given, ctx)

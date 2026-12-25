@@ -332,32 +332,48 @@ test("review fixes: chat.headers bridges session id into Codex session-id, promp
   assert.notEqual(seenReq.headers["session-id"], "stale-key")
 })
 
-test("review fixes: models refresh merges custom models, marks fallback on failure and keeps image flags accurate", async (t) => {
+test("models refresh returns vendor ids without built-in default duplicates, avoids Claude discovery headers, and caches the list", async (t) => {
   isolateConfig(t)
 
   let failNext = false
+  let lastModelsHeaders = {}
   const server = http.createServer(async (req, res) => {
+    if (req.url.includes("/models")) lastModelsHeaders = req.headers
     if (failNext) { res.writeHead(503); res.end("down"); return }
     res.writeHead(200, { "content-type": "application/json" })
-    res.end(JSON.stringify({ data: [{ id: "vendor-model-1", display_name: "Vendor One" }] }))
+    res.end(JSON.stringify({ data: [
+      { id: "claude-code-relay/claude-sonnet-5-5", display_name: "Claude Sonnet 5.5" },
+      { id: "group/deepseek-v4.1-flash", display_name: "DeepSeek-V4.1-Flash" },
+    ] }))
   })
   await new Promise((r) => server.listen(0, "127.0.0.1", r))
   t.after(() => new Promise((r) => server.close(r)))
   const addr = `http://127.0.0.1:${server.address().port}`
 
-  const p = await OpenCodeCliProfilePlugin({}, { cliVersion: "2.6.7" })
-  const given = {
-    api: addr + "/v1",
-    models: { "my-custom-model": { id: "my-custom-model", name: "My Custom", limit: { context: 32000, output: 4096 } } },
-  }
-  const ctx = { auth: { key: "sk-test" }, refresh: true }
+  // Use the Claude Code plugin: it used to send anthropic-version + claude-cli UA
+  // on /models and mix defaultModels into the fetched list.
+  const p = await ClaudeCodeProfilePlugin({}, { cliVersion: "2.1.354" })
+  const given = { api: addr + "/v1", models: { "claude-sonnet-5-5": { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" } } }
+  const ctx = { auth: { key: "sk-test", metadata: { baseURL: addr + "/v1" } }, refresh: true }
   const list = await p.provider.models(given, ctx)
-  assert.ok(list["vendor-model-1"], "vendor model listed")
-  assert.equal(list["my-custom-model"].name, "My Custom", "custom model kept")
-  assert.equal(list["deepseek-v3.2"].capabilities.input.image, false, "text-only model not marked as image-capable")
+
+  // Must NOT trigger upstream Magpie's Claude Code discovery alias rewriting.
+  assert.equal(lastModelsHeaders["anthropic-version"], undefined, "models fetch must not send anthropic-version header")
+  assert.ok(!/claude-cli\//.test(lastModelsHeaders["user-agent"] || ""), "models fetch must not send claude-cli UA")
+  assert.equal(lastModelsHeaders["x-api-key"], "sk-test")
+
+  assert.ok(list["claude-code-relay/claude-sonnet-5-5"], "prefixed vendor id kept as sent")
+  assert.ok(list["group/deepseek-v4.1-flash"], "group/ id from vendor kept as sent")
+  assert.equal(list["claude-sonnet-5-5"], undefined, "built-in default claude-sonnet-5-5 not injected alongside vendor ids")
+  assert.equal(list["claude-opus-5-5"], undefined, "other unserved built-in defaults not injected")
+
+  // Non-refresh call (e.g. after restart / plugin reload) reads the cached vendor list.
+  const freshPlugin = await ClaudeCodeProfilePlugin({}, { cliVersion: "2.1.354" })
+  const nonRefresh = await freshPlugin.provider.models(given, { auth: { key: "sk-test", metadata: { baseURL: addr + "/v1" } } })
+  assert.ok(nonRefresh["claude-code-relay/claude-sonnet-5-5"], "cached vendor list restored on non-refresh call")
 
   failNext = true
   const fb = await p.provider.models(given, ctx)
   assert.equal(fb[Symbol.for("magpie.fellBack")], true, "failed refresh flagged as fallback so host keeps prior list")
-  assert.ok(fb["my-custom-model"])
+  assert.ok(fb["claude-code-relay/claude-sonnet-5-5"], "cached vendor list used as fallback instead of short defaults")
 })

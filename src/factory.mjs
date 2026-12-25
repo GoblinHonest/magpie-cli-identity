@@ -5,7 +5,7 @@ import path from "node:path"
 import { shapeMessagesBody, applyClaudeCodeHeaders } from "./profile.mjs"
 import { VersionManager, VERSION_SPECS, BUILTIN_CLI_VERSION, STAINLESS_PACKAGE_VERSION, STAINLESS_RUNTIME_VERSION } from "./version.mjs"
 import {
-  trimSlash, openAIBase, rootBase, sessionSeedFrom, sha256Hex, stripInternalHeaders,
+  trimSlash, openAIBase, rootBase, sessionSeedFrom, sha1Hex, sha256Hex, stripInternalHeaders,
   shapeCodexBody, applyCodexHeaders,
   shapeGrokBody, applyGrokHeaders,
   shapeGeminiCliBody, applyGeminiCliHeaders,
@@ -50,6 +50,8 @@ function openAIEndpointBase(raw) {
   } catch {}
   return clean
 }
+
+const sha1Tag = (s) => sha1Hex(s).slice(0, 12)
 
 function httpOrigin(s) {
   try {
@@ -225,10 +227,26 @@ export function makeCliPlugin(def) {
           const modelBase = def.protocolKind === "anthropic" ? base : (def.protocolKind === "gemini" ? rootBase(base) : openAIBase(base))
           const configured = Array.isArray(opts.models) && opts.models.length
             ? opts.models.map((m) => typeof m === "string" ? { id: m, name: m, context: 200000, output: 64000 } : m)
-            : defaultModels
+            : []
+          const defaultIds = new Set(defaultModels.map((m) => m.id))
+          // Last vendor list fetched for this account Base URL, kept on disk
+          // so non-refresh listings (e.g. right after a restart) don't fall
+          // back to our short built-in defaults before magpie's own cache.
+          const cacheFile = path.join(cacheDir, `${key}-models-${sha1Tag(base)}.json`)
+          let cachedList = null
+          try {
+            const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8"))
+            if (Array.isArray(raw) && raw.length) cachedList = raw
+          } catch {}
+
           const out = {}
-          for (const m of configured) out[m.id] = modelEntry(m, modelBase, npm)
+          for (const m of (cachedList || defaultModels)) out[m.id] = modelEntry(m, modelBase, npm)
+          for (const m of configured) out[m.id] = { ...(out[m.id] || {}), ...modelEntry(m, modelBase, npm) }
           for (const [id, m] of Object.entries(given?.models || {})) {
+            // given.models includes our config() defaults: keep a manual
+            // addition, never force a built-in default over the vendor list.
+            const isBuiltinOnly = defaultIds.has(id) && !(cachedList || []).some((x) => x.id === id)
+            if (isBuiltinOnly && !opts.models?.some?.((x) => (typeof x === "string" ? x : x.id) === id)) continue
             const prior = out[id]
             out[id] = {
               ...(prior || {}),
@@ -245,12 +263,15 @@ export function makeCliPlugin(def) {
                 const url = def.protocolKind === "anthropic"
                   ? anthropicRoot(base) + "/models?limit=100"
                   : modelBase + "/models"
+                // Do NOT send anthropic-version or claude-cli UA here: an
+                // upstream Magpie gateway treats that pair as Claude Code's
+                // gateway model discovery and rewrites non-Claude ids into
+                // synthetic "anthropic/magpie-<n>" aliases.
                 const h = { accept: "application/json" }
                 if (def.protocolKind === "anthropic") {
-                  h["anthropic-version"] = "2023-06-01"
                   if (opts.authHeader === "bearer" || meta.authHeader === "bearer") h["authorization"] = `Bearer ${apiKey}`
                   else h["x-api-key"] = apiKey
-                  h["user-agent"] = `claude-cli/${currentVersion()} (external, cli)`
+                  h["user-agent"] = "magpie-cli-identity"
                 } else {
                   h["authorization"] = `Bearer ${apiKey}`
                   h["user-agent"] = def.uaHint ? def.uaHint(currentVersion()) : "magpie-cli-identity"
@@ -259,22 +280,21 @@ export function makeCliPlugin(def) {
                 if (res.ok) {
                   const list = normalizeModelList(await res.text())
                   if (list) {
-                    // Vendor models fill the list; entries already in `out`
-                    // (user's given/customized models and defaults) keep their
-                    // overrides and custom-only ids are preserved.
+                    // Vendor list is the source of truth: built-in defaults the
+                    // vendor does not serve are NOT injected alongside it.
                     const merged = {}
                     for (const m of list) merged[m.id] = modelEntry(m, modelBase, npm)
-                    for (const [id, m] of Object.entries(out)) {
-                      if (merged[id]) {
-                        const baseM = merged[id]
-                        const userGiven = given?.models?.[id]
-                        merged[id] = userGiven
-                          ? { ...baseM, ...m, api: { ...baseM.api, ...(m.api || {}), id: m.api?.id || id, url: modelBase, npm } }
-                          : { ...baseM, name: m.name || baseM.name }
-                      } else {
-                        merged[id] = m
-                      }
+                    for (const m of configured) {
+                      merged[m.id] = { ...modelEntry(m, modelBase, npm), name: m.name || merged[m.id]?.name || m.id }
                     }
+                    for (const [id, m] of Object.entries(given?.models || {})) {
+                      if (defaultIds.has(id) && !merged[id]) continue
+                      if (!merged[id]) merged[id] = m
+                    }
+                    try {
+                      fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
+                      fs.writeFileSync(cacheFile, JSON.stringify(list), { mode: 0o600 })
+                    } catch {}
                     return merged
                   }
                 }
